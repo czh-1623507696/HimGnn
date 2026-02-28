@@ -108,12 +108,12 @@ def get_classification_dataset(dataset: str,
                                      BOND_FEATURIZER,
                                      n_jobs=n_jobs)
     
-    """
+
     train, val,test= ScaffoldSplitter.train_val_test_split(dataset=data,sanitize=False,
-                                                      frac_train=split_ratio[0], 
+                                                      frac_train=split_ratio[0],
                                                       frac_val=split_ratio[1],
                                                       frac_test=split_ratio[2],scaffold_func='smiles')
-    """
+
     train,val,test=scaffold_split(dataset=data,ramdom_state=seed)
     train_gs, train_ls, train_masks, train_tw = get_data(train)
     val_gs, val_ls, val_masks, val_tw = get_data(val)

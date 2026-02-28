@@ -3,6 +3,8 @@ import argparse
 import numpy as np
 import dgl
 import torch
+import os
+import json
 from models.model import HGNN
 from models.utils import GraphDataset_Classification,GraphDataLoader_Classification,\
                   AUC,RMSE,\
@@ -19,8 +21,26 @@ def main(args):
         task_type='classification'
     else:
         task_type='regression'
+    
+    # ===== 新增：用于收集所有折的训练数据 =====
+    all_folds_history = {}
+    
     for seed in range(args.seed,args.seed+args.folds):
         print('folds:',seed)
+        
+        # ===== 新增：当前折的训练历史 =====
+        fold_history = {
+            'train_loss': [],
+            'train_score': [],
+            'train_auprc': [],
+            'val_score': [],
+            'val_auprc': [],
+            'test_score': [],
+            'test_auprc': [],
+            'best_epoch': 0,
+            'best_val_score': 0,
+            'best_test_score': 0
+        }
 
 
         if task_type=='classification':
@@ -72,6 +92,9 @@ def main(args):
             model.train()
             traYAll = []
             traPredictAll = []
+            epoch_loss = 0  # 新增：记录epoch总损失
+            num_batches = 0  # 新增：记录batch数
+            
             for i, (gs, labels) in enumerate(train_dl):
                 traYAll += labels.detach().cpu().numpy().tolist()
                 gs = gs.to(args.device)
@@ -96,8 +119,20 @@ def main(args):
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
-                traPredictAll += logits.detach().cpu().numpy().tolist()  
+                traPredictAll += logits.detach().cpu().numpy().tolist()
+                
+                # 新增：累计损失
+                epoch_loss += loss.item()
+                num_batches += 1
+                
             train_score,train_AUPRC=metric(traYAll,traPredictAll)
+            
+            # 新增：记录平均损失
+            avg_epoch_loss = epoch_loss / num_batches
+            fold_history['train_loss'].append(avg_epoch_loss)
+            fold_history['train_score'].append(train_score)
+            fold_history['train_auprc'].append(train_AUPRC)
+            
             model.eval()
             with torch.no_grad():
                     val_af = val_gs.nodes['atom'].data['feat']
@@ -123,6 +158,13 @@ def main(args):
                     val_score,val_AUPRC= metric(val_labels.detach().cpu().numpy().tolist(), val_logits.detach().cpu().numpy().tolist())
                     
                     test_score,test_AUPRC=metric(test_labels.detach().cpu().numpy().tolist(), test_logits.detach().cpu().numpy().tolist())
+                    
+                    # 新增：记录验证和测试分数
+                    fold_history['val_score'].append(val_score)
+                    fold_history['val_auprc'].append(val_AUPRC)
+                    fold_history['test_score'].append(test_score)
+                    fold_history['test_auprc'].append(test_AUPRC)
+                    
                     ###################################################
                     if task_type=='classification':
                         if best_val_score<val_score:
@@ -148,6 +190,12 @@ def main(args):
                         print("Train RMSE: {}".format(train_score))
                         print("Val RMSE: {}".format(val_score))
                         print('Test RMSE: {}'.format(test_score))
+        
+        # 新增：记录当前折的最佳结果
+        fold_history['best_epoch'] = best_epoch
+        fold_history['best_val_score'] = best_val_score
+        fold_history['best_test_score'] = best_test_score
+        all_folds_history[f'fold_{seed}'] = fold_history
        
         max_score_list.append(best_test_score)
         max_aupr_list.append(best_test_aupr)
@@ -157,13 +205,40 @@ def main(args):
         if task_type=='classification':
             print('best val aupr is ',best_val_aupr)
             print('corresponding best test aupr is ',best_test_aupr)
+    
     print("AUROC:\n")
     print(max_score_list)
     print(np.mean(max_score_list),'+-',np.std(max_score_list))
     print("AUPRC:\n")
     print(np.mean(max_aupr_list),'+-',np.std(max_aupr_list))
+    
+    # ===== 新增：保存训练历史数据用于绘图 =====
+    result_dir = './results/'+args.dataset
+    os.makedirs(result_dir, exist_ok=True)
+    
+    timestamp = datetime.datetime.now().strftime('%m%d_%H%M')
+    
+    # 保存完整训练历史
+    history_file = os.path.join(result_dir, f'training_history_{timestamp}.json')
+    save_data = {
+        'args': vars(args),
+        'task_type': task_type,
+        'folds_history': all_folds_history,
+        'final_results': {
+            'scores': max_score_list,
+            'auprc': max_aupr_list,
+            'mean_score': float(np.mean(max_score_list)),
+            'std_score': float(np.std(max_score_list)),
+            'mean_auprc': float(np.mean(max_aupr_list)),
+            'std_auprc': float(np.std(max_aupr_list))
+        }
+    }
+    with open(history_file, 'w', encoding='utf-8') as f:
+        json.dump(save_data, f, indent=2, ensure_ascii=False)
+    print(f"\n训练历史已保存到: {history_file}")
+    
     try:
-        f=open('./results/'+args.dataset+'/result_'+datetime.datetime.now().strftime('%m%d_%H%M')+'.txt','a',encoding='utf-8');  
+        f=open('./results/'+args.dataset+'/result_'+timestamp+'.txt','a',encoding='utf-8');  
         f.write('\n'.join([key+': '+str(value) for key, value in vars(args).items()])+'\n')
         if task_type=="classification":
             f.write("AUROC:")
@@ -175,7 +250,7 @@ def main(args):
             f.write(str(np.mean(max_aupr_list))+'+-'+str(np.std(max_aupr_list))+'\n')
         f.close()
     except:
-        f=open(args.dataset+'result_'+datetime.datetime.now().strftime('%m%d_%H%M')+'.txt','a',encoding='utf-8');  
+        f=open(args.dataset+'result_'+timestamp+'.txt','a',encoding='utf-8');  
         f.write('\n'.join([key+': '+str(value) for key, value in vars(args).items()])+'\n')
         if task_type=="classification":
             f.write("AUROC:")
@@ -187,7 +262,7 @@ def main(args):
             f.write(str(np.mean(max_aupr_list))+'+-'+str(np.std(max_aupr_list))+'\n')
         f.close()
     
-    
+    return history_file  # 返回保存的文件路径，方便后续绘图
 
 
 
@@ -195,7 +270,7 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('--dataset', type=str,choices=['Tox21', 'ClinTox',
                       'SIDER', 'BBBP', 'BACE','ESOL', 'FreeSolv', 'Lipophilicity'],
-                   default='BBBP', help='dataset name')
+                   default='Tox21', help='dataset name')
     p.add_argument('--seed', type=int, default=0, help='seed used to shuffle dataset')
     p.add_argument('--atom_in_dim', type=int, default=37, help='atom feature init dim')
     p.add_argument('--bond_in_dim', type=int, default=13, help='bond feature init dim')
@@ -203,7 +278,7 @@ if __name__ == '__main__':
     p.add_argument('--ss_edge_in_dim', type=int, default=37, help='func group edge feature init dim')
     p.add_argument('--mol_in_dim', type=int, default=167, help='molecule fingerprint init dim')
     p.add_argument('--learning_rate', type=float, default=5e-3, help='Adam learning rate')
-    p.add_argument('--epoch', type=int, default=50, help='train epochs')
+    p.add_argument('--epoch', type=int, default=20, help='train epochs')
     p.add_argument('--batch_size', type=int, default=200, help='batch size for train dataset')
     p.add_argument('--num_neurons', type=list, default=[512],help='num_neurons in MLP')
     p.add_argument('--input_norm', type=str, default='layer', help='input norm')
@@ -212,7 +287,7 @@ if __name__ == '__main__':
     p.add_argument('--device', type=str, default='cuda:0', help='fitting device')
     p.add_argument('--dist',type=float,default=0.005,help='dist loss func hyperparameter lambda')
     p.add_argument('--split_ratio',type=list,default=[0.8,0.1,0.1],help='ratio to split dataset')
-    p.add_argument('--folds',type=int,default=10,help='k folds validation')
+    p.add_argument('--folds',type=int,default=5,help='k folds validation')
     p.add_argument('--n_jobs',type=int,default=10,help='num of threads for the handle of the dataset')
     p.add_argument('--resdual',type=bool,default=False,help='resdual choice in message passing')
     p.add_argument('--shuffle',type=bool,default=False,help='whether to shuffle the train dataset')
